@@ -9,9 +9,15 @@ jobs:
     steps:
     - uses: actions/checkout@v3
 
-    - name: Install acme
+    - name: Install asxxxx
       run: |
-        sudo apt-get install acme
+        wget --no-verbose https://github.com/6502org/6502.org/raw/74f5d0c0f9b73d5e353bde7b3b25ea7f43b527a1/public/tools/asm/asxs5p50.zip
+        unzip -q asxs5p50.zip
+        make -C asxv5pxx/asxmak/linux/build all
+        echo "$PWD/asxv5pxx/asxmak/linux/build" >> $GITHUB_PATH
+
+    - name: Install srecord
+      run: sudo apt-get install -y srecord
 
     - name: Re-assemble original binary
       run: |
