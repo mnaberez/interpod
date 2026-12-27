@@ -34,15 +34,15 @@
 ;   it, otherwise to the RS-232 port.  Secondary address 31 on that device
 ;   number is the Interpod's command channel (see cmd_hashes for commands).
 ;
-; - When the Interpod is the IEC talker it takes each byte from the
-;   IEEE-488 device before the computer asks for it.  If the computer stops
-;   reading (UNTALK), the byte it did not ask for is kept in a table and is
-;   sent first the next time the same device and secondary address are told
-;   to TALK.
+; - When the Interpod is the IEC talker it reads each byte ahead from the
+;   IEEE-488 device, before the computer asks for it.  If the computer
+;   stops reading (UNTALK), the read-ahead byte is saved in a read-ahead
+;   buffer for that device and secondary address, and is sent first the
+;   next time they are told to TALK.
 ;
 ; - Data sent to secondary address 15 of an IEEE-488 device is watched for
-;   CBM DOS commands that reposition a channel, so that the kept byte for
-;   that channel can be thrown away.
+;   CBM DOS commands that reposition a channel, so that the read-ahead
+;   byte for that channel can be discarded.
 ;
 ;Hardware:
 ;
@@ -83,12 +83,12 @@
                             ;  stack pointer is set to 0 at lab_fae3_idle.
     ieee_status = 0x01      ;IEEE-488 status, same bits as the PET's ST (see st_ below)
     ieee_byte = 0x02        ;Byte to send to IEEE-488, RS-232, or the command channel
-    pend_status = 0x03      ;IEEE-488 status that goes with pend_byte
-    pend_byte = 0x04        ;Byte taken from IEEE-488 but not yet sent to IEC
+    ra_status = 0x03        ;IEEE-488 status that goes with ra_byte
+    ra_byte = 0x04          ;Read-ahead byte: read from IEEE-488 but not yet sent to IEC
     iec_count = 0x06        ;Count of bits left to send to IEC
     iec_byte_out = 0x07     ;Byte to send to IEC (bits are shifted out)
     iec_byte_in = 0x09      ;Byte received from IEC (bits are shifted in)
-    pend_flag = 0x0b        ;1 = pend_byte and pend_status are valid, 0 = not
+    ra_valid = 0x0b         ;1 = ra_byte and ra_status are valid, 0 = not
     cur_pa = 0x0c           ;Primary address (device number) of the last LISTEN or TALK
     cur_sa = 0x0d           ;Secondary address that followed it, 0x80 = none
     own_dev = 0x0e          ;Device number of the RS-232 port and command channel
@@ -127,15 +127,18 @@
                             ;  First byte 0xff = entry is free.
                             ;  NOTE: Entries are added and removed but never looked up
                             ;  for any other purpose in this ROM.
-    pend_table = 0x2c       ;Channels that have a kept byte (see pend_byte).
+    rabuf_chan = 0x2c       ;Read-ahead buffers: which channel each one belongs to.
                             ;  5 entries of 2 bytes: secondary address, primary address.
-                            ;  First byte 0xff = entry is free.
-    pend_data = 0x36        ;The kept byte and its status for each entry in pend_table.
+                            ;  First byte 0xff = this read-ahead buffer is free.
+                            ;  One is claimed when ATN stops a TALK with a read-ahead
+                            ;  byte unsent.  It is freed when a later TALK is stopped
+                            ;  with no read-ahead byte unsent, or the byte is discarded.
+    rabuf_data = 0x36       ;Read-ahead buffers: the read-ahead byte and its status.
                             ;  5 entries of 2 bytes: byte, status.
     acia_flags = 0x40       ;RS-232 options (see af_ below)
 
     rel_table_len = 8       ;Length of rel_table in bytes
-    pend_table_len = 10     ;Length of pend_table in bytes
+    rabuf_chan_len = 10     ;Length of rabuf_chan in bytes
 
 ;6532 RIOT (U3)
     riot = 0x0400
@@ -418,11 +421,11 @@ lab_f88e_not_last:
 ;Otherwise returns the byte in A and iec_byte_out, and sets st_eoi if the
 ;talker asserted EOI.
 ;
-;The byte is also recorded as the kept byte for this channel (pend_byte,
-;pend_status, pend_flag).  That is done before the handshake is finished,
+;The byte is also recorded as the read-ahead byte for this channel (ra_byte,
+;ra_status, ra_valid).  That is done before the handshake is finished,
 ;because IEC ATN is tested in between and may end this routine early.
 ;CBM drives fetch their next byte as soon as NRFD goes low (see TLK30 in
-;the 4040 DOS), so the byte would be lost if it were not kept.
+;the 4040 DOS), so the byte would be lost if it were not saved.
 ;
 sub_f895_ieee_acptr:
     jsr sub_f86f_ieee_ndac_lo               ;NDAC low (data not accepted)
@@ -466,14 +469,14 @@ lab_f8c6_no_eoi:
     eor #0xff                               ;Data lines are inverted
     pha                                     ;Save the byte
     sta iec_byte_out                        ;It is the next byte for IEC
-    sta pend_byte                           ;Record it as the kept byte
+    sta ra_byte                           ;Record it as the read-ahead byte
     lda #1
-    sta pend_flag
+    sta ra_valid
     lda ieee_status
-    sta pend_status
+    sta ra_status
 
     jsr sub_fca8_tstatn                     ;If IEC ATN is asserted, do not return.  The
-                                            ;  kept byte is saved for the next TALK and the
+                                            ;  read-ahead byte is saved for the next TALK and the
                                             ;  IEEE-488 handshake is left unfinished.
 
     lda via_porta_nh
@@ -584,7 +587,7 @@ lab_f8fc_clear_ram:
     stx via_porta_nh                        ;Release ATN, DAV, NRFD, NDAC
     stx via_portb                           ;Release EOI, set the LED output high
 
-    ;Mark every entry in rel_table and pend_table as free
+    ;Mark every entry in rel_table and every read-ahead buffer as free
 
     ldy #0x3f-mem_0021
 lab_f945_fill:
@@ -697,7 +700,7 @@ lab_f9a7_no_eoi:
     beq lab_f9b4_send                       ;Branch if no error
 
     lda #0
-    sta pend_flag                           ;There is no byte to keep
+    sta ra_valid                           ;There is no read-ahead byte to save
     jmp lab_fcb0_atn_abort                  ;Give up and go wait for ATN
 
 lab_f9b4_send:
@@ -751,7 +754,7 @@ lab_f9e5_valid_delay:
     jsr sub_fcf9_iec_wait_data_lo           ;Wait for the listener to acknowledge the byte
 
     lda #0
-    sta pend_flag                           ;The byte got there.  It is no longer kept.
+    sta ra_valid                           ;The byte got there.  It is no longer a read-ahead byte.
     rts
 
 ;The listener was holding DATA low when we were about to send a bit
@@ -1079,14 +1082,14 @@ lab_fb46_talk:
 ;CLOSE
 lab_fb50_close:
     jsr sub_fd19_set_sa_4_bits              ;cur_sa = low 4 bits, set dos_cmd_chan if 15
-    jsr sub_ff5d_pend_remove                ;Throw away any kept byte for this channel
+    jsr sub_ff5d_rabuf_remove                ;Discard any read-ahead byte for this channel
     jsr sub_ff15_rel_remove                 ;Remove this channel from rel_table
     jmp lab_fb89_unaddress                  ;Forward it, then we are done with this device
 
 ;OPEN
 lab_fb5c_open:
     jsr sub_fd19_set_sa_4_bits              ;cur_sa = low 4 bits, set dos_cmd_chan if 15
-    jsr sub_ff5d_pend_remove                ;Throw away any kept byte for this channel
+    jsr sub_ff5d_rabuf_remove                ;Discard any read-ahead byte for this channel
     jsr sub_ff15_rel_remove                 ;Remove this channel from rel_table
     jmp lab_fbc7_forward_cmd                ;Acknowledge and forward to IEEE-488
 
@@ -1284,14 +1287,65 @@ lab_fc4c_atn_hi:
 ;
 ;Like TALK in the 1541 DOS.
 ;
+;After sending a byte to IEC, this loop reads the next one from IEEE-488
+;right away (lab_fc82_next_byte), before knowing if the computer wants
+;it.  If the computer sends UNTALK instead, that read-ahead byte must be
+;saved or it is lost: the IEEE-488 device will not send it again.
+;
+;The IEC protocol forces this read-ahead.  The IEC talker (Interpod)
+;goes first: it releases CLK to say it is ready to send
+;(lab_fc85_send).  The IEC listener (computer) waits for that before it
+;releases DATA to say it wants the byte, so the Interpod can not find
+;out if the byte is wanted before saying it is ready.  Once DATA is
+;released, the Interpod must pull CLK low to start the byte within about
+;250 microseconds.  If it does not, the computer takes the delay to mean
+;EOI ("this is the last byte").  A read from IEEE-488 can take far
+;longer than that (up to about 65 ms), and it is the read that tells the
+;Interpod whether to signal EOI.  So the Interpod must already have the
+;byte when it releases CLK.
+;
+;Example:
+;
+;  A file on IEEE-488 device 8 contains "ABC".  The computer has it open
+;  with secondary address 2 and does GET#2,A$ twice.
+;
+;  For each GET#2, the computer does this on IEC:
+;    1. Asserts ATN, sends 0x48 (TALK device 8) and 0x62 (secondary address 2)
+;    2. Releases ATN, receives one byte
+;    3. Asserts ATN, sends 0x5f (UNTALK), releases ATN
+;
+;  Computer sends  Interpod does
+;  -------------   ----------------------------------------------------
+;  TALK            Finds no read-ahead buffer for device 8, secondary
+;                  address 2.  Reads "A" from IEEE-488.  Sends "A" to IEC.
+;                  Reads "B" from IEEE-488.  The drive is now at "C".
+;
+;  UNTALK          "B" was never sent.  sub_fca8_tstatn sees ATN and
+;                  saves "B" in a free read-ahead buffer.
+;
+;  TALK            Finds "B" in the read-ahead buffer and sends it to
+;                  IEC without reading from IEEE-488 first.
+;                  Then reads "C" from IEEE-488.
+;
+;  UNTALK          "C" was never sent.  sub_fca8_tstatn sees ATN and
+;                  saves "C" in the same read-ahead buffer, over "B".
+;
+;Without the read-ahead buffer, the second GET#2 would return "C" and
+;"B" would be lost.
+;
+;The read-ahead buffer is freed when a TALK is stopped with nothing
+;unsent.  That happens after the last byte of the file: "C" is sent with
+;EOI, nothing more is read, and the UNTALK that follows finds no
+;read-ahead byte.
+;
 lab_fc53_talk:
-    jsr sub_ff6e_pend_load                  ;Look for a kept byte for this channel
-    bcs lab_fc5b_none_kept                  ;Branch if there is none
-    lda #1                                  ;pend_byte and pend_status were loaded
+    jsr sub_ff6e_rabuf_load                  ;Look for a read-ahead byte for this channel
+    bcs lab_fc5b_rabuf_none                  ;Branch if there is none
+    lda #1                                  ;ra_byte and ra_status were loaded
     .byte opc_bit                           ;Skip next 2 bytes
-lab_fc5b_none_kept:
+lab_fc5b_rabuf_none:
     lda #0
-    sta pend_flag
+    sta ra_valid
 
     lda own_chan
     bne lab_fc66_turnaround                 ;Skip IEEE-488 if Interpod command channel
@@ -1301,20 +1355,20 @@ lab_fc66_turnaround:
     jsr sub_fa04_delay                      ;Delay about 50 us
     jsr sub_fcc8_iec_clklo                  ;Pull CLK low: we are the IEC talker now
 
-    lda pend_flag
-    beq lab_fc7e_no_kept_byte               ;Branch if there is no kept byte
+    lda ra_valid
+    beq lab_fc7e_no_ra_byte               ;Branch if there is no read-ahead byte
 
-    ;Send the kept byte first
+    ;Send the read-ahead byte first
 
-    lda pend_byte
+    lda ra_byte
     sta iec_byte_out
-    lda pend_status
+    lda ra_status
     sta ieee_status
     and #st_errors
     beq lab_fc85_send                       ;Branch to send it if its status has no error
     bne lab_fca2_send_cr                    ;Branch always
 
-lab_fc7e_no_kept_byte:
+lab_fc7e_no_ra_byte:
     lda ieee_status
     bne lab_fca2_send_cr                    ;Branch if forwarding TALK gave an error
 
@@ -1335,9 +1389,9 @@ lab_fc8b_wait_listener:
     jsr sub_f998_iec_talk_byte              ;Send the byte to IEC
 
     lda ieee_status
-    beq lab_fc82_next_byte                  ;Branch to get the next byte unless that was the
-                                            ;  last one.  Note this reads a byte from
-                                            ;  IEEE-488 before the computer has asked for it.
+    beq lab_fc82_next_byte                  ;Branch to read the next byte ahead unless that
+                                            ;  was the last one.  The computer has not asked
+                                            ;  for it yet (see lab_fc53_talk).
 
     ;That was the last byte (EOI)
 
@@ -1355,8 +1409,8 @@ lab_fca2_send_cr:
 ;Return if IEC ATN is not asserted, otherwise stop talking and go service it
 ;
 ;Like TSTATN in the 1541 DOS.  The caller is a talker.  If ATN is asserted
-;this does not return: the byte we were about to send is kept for the
-;next TALK and control goes to lab_fae3_idle.
+;this does not return: the read-ahead byte we were about to send is saved
+;for the next TALK and control goes to lab_fae3_idle.
 ;
 sub_fca8_tstatn:
     lda via_portb
@@ -1366,16 +1420,16 @@ sub_fca8_tstatn:
 
 lab_fcb0_atn_abort:
     lda own_chan
-    beq lab_fcba_keep_byte                  ;Branch if not the Interpod command channel
+    beq lab_fcba_save_ra_byte                  ;Branch if not the Interpod command channel
 
     ;The command channel was being read.  The next read starts over with "OK".
 
     jsr sub_fe59_cmd_ok
     jmp lab_fcbd_clear
 
-lab_fcba_keep_byte:
-    jsr sub_ff7c_pend_save                  ;Keep the unsent byte for this channel, or
-                                            ;  remove the channel's entry if there is none
+lab_fcba_save_ra_byte:
+    jsr sub_ff7c_rabuf_save                  ;Save the read-ahead byte for this channel, or
+                                            ;  free its read-ahead buffer if there is none
 
 lab_fcbd_clear:
     lda #0
@@ -1787,10 +1841,10 @@ lab_fe49_had_parameters:
     cmp #hash_clear
     bne lab_fe55_not_clear
 
-    ;CLEAR: throw away the kept byte for a device and secondary address.
+    ;CLEAR: discard the read-ahead byte for a device and secondary address.
     ;The parameters are already in cur_pa and cur_sa.
 
-    jsr sub_ff5d_pend_remove
+    jsr sub_ff5d_rabuf_remove
     jmp sub_fe59_cmd_ok                     ;Message = "OK"
 
 lab_fe55_not_clear:
@@ -1830,8 +1884,8 @@ lab_fe5c_cmd_err:
 ;  "U1" "U2" "UA" "UB"      Block read and write
 ;  "B-R" "B-P" "B-W"        Block read, buffer pointer, block write
 ;
-;The kept byte for that channel (see pend_byte) would be stale after one
-;of these, so it is thrown away.
+;The read-ahead byte for that channel (see ra_byte) would be stale after
+;one of these, so it is discarded.
 ;
 ;The work is done by a small state machine.  parse_state holds an offset
 ;into dos_patterns, where the byte at that offset says what to do with
@@ -1909,7 +1963,7 @@ lab_fea8_rel_channel:
     cmp ieee_byte
     bcc lab_feb6_finished                   ;Branch if the byte is above 31
     lda ieee_byte
-    jsr sub_fee9_drop_kept_byte             ;cur_sa = channel, throw away its kept byte
+    jsr sub_fee9_drop_ra_byte             ;cur_sa = channel, discard its read-ahead byte
     jsr sub_fefd_rel_add                    ;Add the channel to rel_table
 
 lab_feb6_finished:
@@ -1944,14 +1998,14 @@ lab_febb_block_channel:
     stx blk_chan_state                      ;Finished
     sec
     sbc #0x26                               ;A = second digit + 10
-    jmp sub_fee9_drop_kept_byte             ;cur_sa = channel, throw away its kept byte
+    jmp sub_fee9_drop_ra_byte             ;cur_sa = channel, discard its read-ahead byte
 
 lab_fed2_one_digit:
     lda #0xfe
     sta blk_chan_state                      ;Finished
     lda blk_first_digit
     sbc #0x30                               ;A = first digit (carry is set)
-    jmp sub_fee9_drop_kept_byte             ;cur_sa = channel, throw away its kept byte
+    jmp sub_fee9_drop_ra_byte             ;cur_sa = channel, discard its read-ahead byte
 
 lab_fedd_first_digit:
     jsr sub_fef1_is_digit
@@ -1963,11 +2017,11 @@ lab_fedd_first_digit:
 lab_fee8_rts:
     rts
 
-;Throw away the kept byte for channel A on the current device
+;Discard the read-ahead byte for channel A on the current device
 ;Also changes cur_sa to A and finishes with this DOS command.
-sub_fee9_drop_kept_byte:
+sub_fee9_drop_ra_byte:
     sta cur_sa
-    jsr sub_ff5d_pend_remove
+    jsr sub_ff5d_rabuf_remove
     jmp lab_feb6_finished
 
 ;Test if A is an ASCII digit
@@ -2096,52 +2150,52 @@ lab_ff57_fatal:
     jsr sub_f969_delay_led                  ;Wait about 65 ms, then toggle the LED
     jmp lab_ff57_fatal
 
-;Remove the current channel (cur_sa, cur_pa) from pend_table
-sub_ff5d_pend_remove:
-    jsr sub_ff67_pend_find
-    bcs lab_ff66_rts                        ;Done if it is not in the table
+;Free the read-ahead buffer of the current channel (cur_sa, cur_pa)
+sub_ff5d_rabuf_remove:
+    jsr sub_ff67_rabuf_find
+    bcs lab_ff66_rts                        ;Done if it does not have one
     ldx #0xff
-    stx pend_table-1,y                      ;Mark the entry as free
+    stx rabuf_chan-1,y                      ;Mark the read-ahead buffer as free
 lab_ff66_rts:
     rts
 
-;Find the current channel in pend_table
-sub_ff67_pend_find:
-    lda #pend_table
-    ldx #pend_table_len
+;Find the read-ahead buffer of the current channel
+sub_ff67_rabuf_find:
+    lda #rabuf_chan
+    ldx #rabuf_chan_len
     jmp sub_ff9e_table_find
 
-;Load the kept byte for the current channel into pend_byte and pend_status
+;Load the read-ahead byte for the current channel into ra_byte and ra_status
 ;Returns carry clear if there is one, carry set if not.
-sub_ff6e_pend_load:
-    jsr sub_ff67_pend_find
-    bcs lab_ff7b_rts                        ;Done if it is not in the table
-    ldx pend_data,y
-    stx pend_status
-    ldx pend_data-1,y
-    stx pend_byte
+sub_ff6e_rabuf_load:
+    jsr sub_ff67_rabuf_find
+    bcs lab_ff7b_rts                        ;Done if it has no read-ahead buffer
+    ldx rabuf_data,y
+    stx ra_status
+    ldx rabuf_data-1,y
+    stx ra_byte
 lab_ff7b_rts:
     rts
 
-;Keep the unsent byte for the current channel
+;Save the read-ahead byte for the current channel
 ;
 ;Called when the computer asserts ATN while the Interpod is talking.  If
-;there is an unsent byte (pend_flag), store pend_byte and the status in
-;the table.  If not, remove the channel from the table.
+;there is a read-ahead byte (ra_valid), store ra_byte and the status in
+;the channel's read-ahead buffer.  If not, free that read-ahead buffer.
 ;
-sub_ff7c_pend_save:
-    lda pend_flag
-    beq sub_ff5d_pend_remove                ;Nothing to keep: remove the channel
+sub_ff7c_rabuf_save:
+    lda ra_valid
+    beq sub_ff5d_rabuf_remove                ;No read-ahead byte: free the read-ahead buffer
 
-    jsr sub_ff67_pend_find
-    bcc lab_ff93_found                      ;Branch if the channel has an entry already
+    jsr sub_ff67_rabuf_find
+    bcc lab_ff93_found                      ;Branch if the channel has a read-ahead buffer already
 
     txa                                     ;X = a free entry, or 0xff if there is none
-    bmi lab_ff57_fatal                      ;Branch if the table is full
+    bmi lab_ff57_fatal                      ;Branch if all 5 are in use
     lda cur_pa
-    sta pend_table,x
+    sta rabuf_chan,x
     lda cur_sa
-    sta pend_table-1,x                      ;Make a new entry
+    sta rabuf_chan-1,x                      ;Claim a free read-ahead buffer
     jmp lab_ff95_store
 
 lab_ff93_found:
@@ -2150,9 +2204,9 @@ lab_ff93_found:
 
 lab_ff95_store:
     lda ieee_status
-    sta pend_data,x
-    lda pend_byte
-    sta pend_data-1,x
+    sta rabuf_data,x
+    lda ra_byte
+    sta rabuf_data-1,x
     rts
 
 ;Find the current channel (cur_sa, cur_pa) in a table
